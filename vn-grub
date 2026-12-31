@@ -1,0 +1,1019 @@
+#!/usr/bin/env python3
+"""vn-grub: Standalone Bayer-Dithered Visual Novel / Dating-Sim GRUB2 Theme Generator.
+
+Renders genuine 4x4 Ordered Bayer-dithered manga backgrounds, crisp 3-tone
+aliased pixel-ink character sprites, notebook-grid CHOOSE GIFT & dialogue cards,
+dynamic affection hearts, and a live GRUB2 countdown progress bar across any
+Linux distribution and display resolution (16:9 / 16:10 / 4K).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
+
+REPO_DIR = Path(__file__).resolve().parent
+PACKS_DIR = REPO_DIR / "packs"
+DEFAULT_HALLWAY_BG = REPO_DIR / "assets/backgrounds/school-hallway.jpg"
+
+FONT_MONO_CANDIDATES = [
+    "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-SemiBold.ttf",
+    "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf",
+    "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Medium.ttf",
+    "/usr/share/fonts/noto/NotoSansMono-SemiBold.ttf",
+    "/usr/share/fonts/noto/NotoSansMono-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+    "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Bold.ttf",
+    "/usr/share/fonts/truetype/ubuntu/UbuntuMono-B.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansMono-Bold.ttf",
+]
+
+DEFAULT_ENTRIES = [
+    {"title": "CachyOS Linux", "classes": ["cachyos", "gnu-linux", "gnu", "os"]},
+    {"title": "CachyOS Linux (LTS)", "classes": ["cachyos-lts", "cachyos", "gnu-linux", "gnu", "os"]},
+    {"title": "Windows 11", "classes": ["windows11", "windows", "os"]},
+    {"title": "UEFI / BIOS Settings", "classes": ["efi"]},
+]
+
+DATING_SIM_PALETTES: dict[str, dict[str, tuple[int, int, int]]] = {
+    "shaula_warm": {
+        "ink": (44, 28, 36),       # Deep warm plum-charcoal ink (#2C1C24)
+        "mid": (186, 146, 148),    # Muted dusty rose-maroon midtone (#BA9294)
+        "light": (236, 224, 222),  # Warm cream notebook grid tint (#ECE0DE)
+        "paper": (252, 248, 244),  # Warm ivory paper (#FCF8F4)
+    },
+    "monitoring_blue": {
+        "ink": (20, 56, 74),       # Classic slate-teal ink (#14384A)
+        "mid": (156, 180, 194),    # Cool muted steel-gray midtone (#9CB4C2)
+        "light": (222, 232, 238),  # Soft blue-gray notebook grid tint (#DEE8EE)
+        "paper": (248, 251, 252),  # Crisp paper off-white (#F8FBFC)
+    },
+    "monochrome": {
+        "ink": (26, 26, 28),       # Deep manga ink black
+        "mid": (164, 164, 168),    # Neutral screentone gray
+        "light": (228, 228, 230),  # Light notebook grid
+        "paper": (250, 250, 250),  # Pure manga paper white
+    },
+}
+
+BAYER_4X4 = (
+    np.array(
+        [
+            [0, 8, 2, 10],
+            [12, 4, 14, 6],
+            [3, 11, 1, 9],
+            [15, 7, 13, 5],
+        ],
+        dtype=np.float32,
+    )
+    + 0.5
+) / 16.0
+
+_RESOLVED_FONT_CACHE: str | None = None
+
+
+def pick_font_path() -> str | None:
+    global _RESOLVED_FONT_CACHE
+    if _RESOLVED_FONT_CACHE is not None:
+        return _RESOLVED_FONT_CACHE or None
+    for p in FONT_MONO_CANDIDATES:
+        if Path(p).is_file():
+            _RESOLVED_FONT_CACHE = p
+            return p
+    if shutil.which("fc-match"):
+        for query in ("monospace:weight=bold", "monospace", "sans-serif:weight=bold"):
+            res = subprocess.run(
+                ["fc-match", "-f", "%{file}", query],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            cand = res.stdout.strip()
+            if res.returncode == 0 and cand and Path(cand).is_file():
+                _RESOLVED_FONT_CACHE = cand
+                return cand
+    _RESOLVED_FONT_CACHE = ""
+    return None
+
+
+def load_font(size: int) -> ImageFont.FreeTypeFont:
+    p = pick_font_path()
+    if p:
+        return ImageFont.truetype(p, max(8, int(size)))
+    return ImageFont.load_default()
+
+
+def rgb_to_hex(rgb: tuple[int, int, int]) -> str:
+    return "#{:02x}{:02x}{:02x}".format(*rgb)
+
+
+def chroma_key_sprite(img: Image.Image) -> Image.Image:
+    """Clean border-connected + enclosed-pocket chroma key with edge despill."""
+    rgba = img.convert("RGBA")
+    arr = np.array(rgba, dtype=np.float32)
+    h, w, _ = arr.shape
+
+    border = np.concatenate([
+        arr[0, :, :3],
+        arr[-1, :, :3],
+        arr[:, 0, :3],
+        arr[:, -1, :3],
+    ], axis=0)
+    bg_color = np.median(border, axis=0)
+    rgb = arr[:, :, :3]
+    dist = np.linalg.norm(rgb - bg_color[None, None, :], axis=2)
+
+    bg_mask = np.zeros((h, w), dtype=bool)
+    candidate = dist < 84.0
+    q: deque[tuple[int, int]] = deque()
+    for x in range(w):
+        if candidate[0, x] and not bg_mask[0, x]:
+            bg_mask[0, x] = True
+            q.append((0, x))
+        if candidate[h - 1, x] and not bg_mask[h - 1, x]:
+            bg_mask[h - 1, x] = True
+            q.append((h - 1, x))
+    for y in range(h):
+        if candidate[y, 0] and not bg_mask[y, 0]:
+            bg_mask[y, 0] = True
+            q.append((y, 0))
+        if candidate[y, w - 1] and not bg_mask[y, w - 1]:
+            bg_mask[y, w - 1] = True
+            q.append((y, w - 1))
+
+    while q:
+        cy, cx = q.popleft()
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < h and 0 <= nx < w and not bg_mask[ny, nx] and candidate[ny, nx]:
+                bg_mask[ny, nx] = True
+                q.append((ny, nx))
+
+    is_magenta = bg_color[0] > 160 and bg_color[2] > 160 and bg_color[1] < 110
+    is_green = bg_color[1] > 160 and bg_color[0] < 110 and bg_color[2] < 110
+
+    if is_magenta:
+        bg_mask |= (
+            (dist < 110.0)
+            & (rgb[:, :, 0] > 150.0)
+            & (rgb[:, :, 2] > 150.0)
+            & (rgb[:, :, 1] < 115.0)
+            & ((np.minimum(rgb[:, :, 0], rgb[:, :, 2]) - rgb[:, :, 1]) > 70.0)
+        )
+    elif is_green:
+        bg_mask |= (
+            (dist < 110.0)
+            & (rgb[:, :, 1] > 150.0)
+            & (rgb[:, :, 0] < 115.0)
+            & (rgb[:, :, 2] < 115.0)
+            & ((rgb[:, :, 1] - np.maximum(rgb[:, :, 0], rgb[:, :, 2])) > 70.0)
+        )
+
+    fg_alpha = (~bg_mask).astype(np.float32) * 255.0
+    alpha_img = Image.fromarray(fg_alpha.astype(np.uint8), mode="L")
+    eroded = np.array(alpha_img.filter(ImageFilter.MinFilter(7)), dtype=np.float32)
+    fringe = (~bg_mask) & (eroded < 128)
+
+    soft_alpha = fg_alpha.copy()
+    ramp = np.clip((dist - 70.0) / 88.0, 0.0, 1.0) * 255.0
+    soft_alpha[fringe] = np.minimum(soft_alpha[fringe], ramp[fringe])
+
+    out_rgb = rgb.copy()
+    if is_magenta:
+        r_c, g_c, b_c = out_rgb[:, :, 0], out_rgb[:, :, 1], out_rgb[:, :, 2]
+        excess = np.maximum(0.0, np.minimum(r_c, b_c) - g_c)
+        f_mask = fringe & (excess > 6.0)
+        r_c[f_mask] = np.clip(r_c[f_mask] - excess[f_mask] * 1.05, 0, 255)
+        b_c[f_mask] = np.clip(b_c[f_mask] - excess[f_mask] * 1.05, 0, 255)
+        soft_alpha[fringe & (excess > 45.0)] = 0.0
+    elif is_green:
+        r_c, g_c, b_c = out_rgb[:, :, 0], out_rgb[:, :, 1], out_rgb[:, :, 2]
+        excess = np.maximum(0.0, g_c - np.maximum(r_c, b_c))
+        f_mask = fringe & (excess > 6.0)
+        g_c[f_mask] = np.clip(g_c[f_mask] - excess[f_mask] * 1.05, 0, 255)
+        soft_alpha[fringe & (excess > 45.0)] = 0.0
+
+    out = np.zeros((h, w, 4), dtype=np.uint8)
+    out[:, :, :3] = np.clip(out_rgb, 0, 255).astype(np.uint8)
+    out[:, :, 3] = np.array(
+        Image.fromarray(np.clip(soft_alpha, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.6))
+    )
+    res = Image.fromarray(out, mode="RGBA")
+    bbox = res.getbbox()
+    return res.crop(bbox) if bbox else res
+
+
+def parse_grub_cfg(path: Path) -> list[dict]:
+    """Parse top-level GRUB2 menuentries and their --class tokens (ignoring submenus)."""
+    try:
+        if not path.is_file():
+            return []
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    entries: list[dict] = []
+    pat = re.compile(r"""^\s*menuentry\s+(['"])(.*?)\1(.*)$""")
+    sub_pat = re.compile(r"""^\s*submenu\s+(['"])""")
+    class_pat = re.compile(r"--class\s+([a-zA-Z0-9._-]+)")
+    submenu_depth = 0
+    for line in text.splitlines():
+        if submenu_depth > 0:
+            submenu_depth += line.count("{") - line.count("}")
+            if submenu_depth < 0:
+                submenu_depth = 0
+            continue
+        if sub_pat.match(line):
+            submenu_depth += max(1, line.count("{") - line.count("}"))
+            continue
+        m = pat.match(line)
+        if not m:
+            continue
+        title = m.group(2).strip()
+        rest = m.group(3)
+        classes = class_pat.findall(rest)
+        if title:
+            entries.append({"title": title, "classes": classes or ["linux"]})
+    return entries
+
+
+def detect_drm_resolution() -> tuple[int, int] | None:
+    """Read native preferred resolution from connected Linux DRM display connectors."""
+    drm = Path("/sys/class/drm")
+    if not drm.is_dir():
+        return None
+    for status_file in sorted(drm.glob("card*-*/status")):
+        try:
+            if status_file.read_text(encoding="utf-8", errors="ignore").strip() != "connected":
+                continue
+            modes_file = status_file.parent / "modes"
+            if not modes_file.is_file():
+                continue
+            first_mode = modes_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if first_mode:
+                m = re.match(r"^(\d{3,4})x(\d{3,4})", first_mode[0].strip())
+                if m:
+                    w, h = int(m.group(1)), int(m.group(2))
+                    if w >= 640 and h >= 480:
+                        return w, h
+        except OSError:
+            continue
+    return None
+
+
+def detect_resolution(res_arg: str | None) -> tuple[int, int]:
+    """Detect target resolution: CLI override -> GRUB_GFXMODE -> connected DRM display -> 1920x1080."""
+    if res_arg and "x" in res_arg.lower():
+        parts = res_arg.lower().split("x", 1)
+        try:
+            w, h = int(parts[0]), int(parts[1])
+            if w >= 640 and h >= 480:
+                return w, h
+        except ValueError:
+            pass
+    grub_def = Path("/etc/default/grub")
+    if grub_def.is_file():
+        try:
+            for line in grub_def.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.strip().startswith("GRUB_GFXMODE="):
+                    m = re.search(r"(\d{3,4})x(\d{3,4})", line)
+                    if m:
+                        return int(m.group(1)), int(m.group(2))
+        except OSError:
+            pass
+    drm_res = detect_drm_resolution()
+    if drm_res:
+        return drm_res
+    return 1920, 1080
+
+
+def resolve_state_for_entry(entry: dict, pack: dict) -> str:
+    classes = [c.lower() for c in entry.get("classes", [])]
+    title_low = str(entry.get("title", "")).lower()
+    for rule in pack.get("class_rules", []):
+        st = rule.get("state")
+        if st not in pack.get("states", {}):
+            continue
+        rule_classes = [c.lower() for c in rule.get("classes", [])]
+        if any(c in rule_classes for c in classes):
+            return st
+        if any(tok.lower() in title_low for tok in rule.get("title_contains", [])):
+            return st
+    return "linux" if "linux" in pack.get("states", {}) else next(iter(pack["states"]))
+
+
+def wrap_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, max_w: int) -> list[str]:
+    words = text.split(" ")
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        trial = f"{cur} {w}".strip()
+        bb = draw.textbbox((0, 0), trial, font=font)
+        if bb[2] - bb[0] <= max_w or not cur:
+            cur = trial
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def bayer_dither_bg(
+    img: Image.Image,
+    lo_w: int,
+    lo_h: int,
+    ink: tuple[int, int, int],
+    paper: tuple[int, int, int],
+) -> Image.Image:
+    """Convert any background image into crisp 2-color ordered 4x4 Bayer pixel dither."""
+    sw, sh = img.size
+    scale = max(lo_w / sw, lo_h / sh)
+    nw, nh = round(sw * scale), round(sh * scale)
+    rs = img.convert("L").resize((nw, nh), Image.Resampling.LANCZOS)
+    x0, y0 = (nw - lo_w) // 2, (nh - lo_h) // 2
+    gray = rs.crop((x0, y0, x0 + lo_w, y0 + lo_h))
+    gray = ImageEnhance.Contrast(gray).enhance(1.18)
+    arr = np.asarray(gray, dtype=np.float32) / 255.0
+
+    ty = math.ceil(lo_h / 4)
+    tx = math.ceil(lo_w / 4)
+    thresh = np.tile(BAYER_4X4, (ty, tx))[:lo_h, :lo_w]
+
+    mask = arr > thresh
+    out = np.zeros((lo_h, lo_w, 3), dtype=np.uint8)
+    out[mask] = paper
+    out[~mask] = ink
+    return Image.fromarray(out, mode="RGB")
+
+
+def prepare_dating_sim_background(
+    bg_path: Path | None,
+    w: int,
+    h: int,
+    ds_pal: dict[str, tuple[int, int, int]],
+) -> Image.Image:
+    px = max(2, round(4 * (h / 1600.0)))
+    lo_w = max(160, w // px)
+    lo_h = max(100, h // px)
+    if bg_path and bg_path.is_file():
+        bg_lo = bayer_dither_bg(Image.open(bg_path), lo_w, lo_h, ds_pal["ink"], ds_pal["paper"])
+        return bg_lo.resize((w, h), Image.Resampling.NEAREST).convert("RGBA")
+    return Image.new("RGBA", (w, h), (*ds_pal["paper"], 255))
+
+
+def pixelize_sprite_3tone(
+    sprite_rgba: Image.Image,
+    target_h: int,
+    ink: tuple[int, int, int],
+    mid: tuple[int, int, int],
+    paper: tuple[int, int, int],
+) -> Image.Image:
+    """Turn a hand-inked character sprite into crisp aliased 3-tone pixel-ink art with a 1px paper halo."""
+    bbox = sprite_rgba.getbbox()
+    if bbox:
+        sprite_rgba = sprite_rgba.crop(bbox)
+    w, h = sprite_rgba.size
+    target_w = max(1, round(w * (target_h / max(1, h))))
+
+    small = sprite_rgba.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    arr = np.asarray(small, dtype=np.float32)
+    r, g, b, a = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2], arr[:, :, 3]
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+
+    blur_l = np.asarray(
+        Image.fromarray(np.clip(lum, 0, 255).astype(np.uint8), mode="L").filter(ImageFilter.GaussianBlur(1.6)),
+        dtype=np.float32,
+    )
+    blur_g = np.asarray(
+        Image.fromarray(np.clip(g, 0, 255).astype(np.uint8), mode="L").filter(ImageFilter.GaussianBlur(1.2)),
+        dtype=np.float32,
+    )
+    local_dark = (blur_l - lum) > 18.0
+    blush_hatch = (lum > 182.0) & ((blur_g - g) > 10.0) & ((r - g) > 22.0)
+
+    fg = a > 128
+    is_ink = (lum < 74.0) | (local_dark & (lum < 168.0)) | blush_hatch
+    is_paper = (~is_ink) & (lum >= 186.0)
+    is_mid = (~is_ink) & (~is_paper)
+
+    pad = 4
+    ph, pw = target_h + pad * 2, target_w + pad * 2
+    out = np.zeros((ph, pw, 4), dtype=np.uint8)
+    sl_y, sl_x = slice(pad, pad + target_h), slice(pad, pad + target_w)
+    out[sl_y, sl_x][fg & is_ink, :3] = ink
+    out[sl_y, sl_x][fg & is_mid, :3] = mid
+    out[sl_y, sl_x][fg & is_paper, :3] = paper
+    out[sl_y, sl_x][fg, 3] = 255
+
+    fg_pad = out[:, :, 3] > 128
+    alpha_img = Image.fromarray(out[:, :, 3], mode="L")
+    ink_ring = (np.asarray(alpha_img.filter(ImageFilter.MaxFilter(3)), dtype=np.uint8) > 128) & (~fg_pad)
+    out[ink_ring, :3] = ink
+    out[ink_ring, 3] = 255
+
+    alpha2 = Image.fromarray(out[:, :, 3], mode="L")
+    halo_ring = (np.asarray(alpha2.filter(ImageFilter.MaxFilter(3)), dtype=np.uint8) > 128) & (out[:, :, 3] == 0)
+    out[halo_ring, :3] = paper
+    out[halo_ring, 3] = 255
+    return Image.fromarray(out, mode="RGBA")
+
+
+def draw_pixel_heart(
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    y: int,
+    px: int,
+    ink: tuple[int, int, int],
+    filled: bool = True,
+    fill_mid: tuple[int, int, int] | None = None,
+) -> None:
+    pattern_full = (
+        "01100110",
+        "12211221",
+        "12222221",
+        "12222221",
+        "01222210",
+        "00122100",
+        "00011000",
+    )
+    pattern_empty = (
+        "01100110",
+        "10011001",
+        "10000001",
+        "10000001",
+        "01000010",
+        "00100100",
+        "00011000",
+    )
+    pat = pattern_full if filled else pattern_empty
+    mid_c = fill_mid or ink
+    for ry, row in enumerate(pat):
+        for rx, ch in enumerate(row):
+            if ch == "1":
+                draw.rectangle((x + rx * px, y + ry * px, x + (rx + 1) * px - 1, y + (ry + 1) * px - 1), fill=ink)
+            elif ch == "2":
+                draw.rectangle((x + rx * px, y + ry * px, x + (rx + 1) * px - 1, y + (ry + 1) * px - 1), fill=mid_c)
+
+
+def draw_notebook_box(
+    draw: ImageDraw.ImageDraw,
+    box: tuple[int, int, int, int],
+    radius: int,
+    border: int,
+    grid_step: int,
+    ds_pal: dict[str, tuple[int, int, int]],
+) -> None:
+    x1, y1, x2, y2 = box
+    sh = border * 2
+    draw.rounded_rectangle((x1 + sh, y1 + sh, x2 + sh, y2 + sh), radius=radius, fill=ds_pal["ink"])
+    draw.rounded_rectangle(box, radius=radius, fill=ds_pal["paper"])
+    pad = border + 2
+    for gx in range(x1 + grid_step, x2 - pad, grid_step):
+        draw.line((gx, y1 + pad, gx, y2 - pad), fill=ds_pal["light"], width=max(1, border // 2))
+    for gy in range(y1 + grid_step, y2 - pad, grid_step):
+        draw.line((x1 + pad, gy, x2 - pad, gy), fill=ds_pal["light"], width=max(1, border // 2))
+    draw.rounded_rectangle(box, radius=radius, outline=ds_pal["ink"], width=border)
+
+
+def compute_layout(w: int, h: int, num_entries: int) -> dict:
+    s = h / 1600.0
+    margin_x = round(w * 0.035)
+    gap_x = round(w * 0.024)
+    menu_w = round(min(w * 0.305, max(w * 0.27, 768 * s)))
+    dlg_x1 = margin_x
+    menu_x2 = w - margin_x
+    menu_x1 = menu_x2 - menu_w
+    dlg_x2 = menu_x1 - gap_x
+
+    pbar_h = max(14, round(26 * s))
+    pbar_y2 = h - round(46 * s)
+    pbar_y1 = pbar_y2 - pbar_h
+    box_y2 = pbar_y1 - round(36 * s)
+    dlg_h = round(382 * s)
+    dlg_y1 = box_y2 - dlg_h
+
+    vis_entries = max(2, min(num_entries, 6))
+    item_h = round(84 * s) if vis_entries <= 4 else round(66 * s)
+    item_gap = round(16 * s) if vis_entries <= 4 else round(12 * s)
+    menu_h = round(66 * s) + vis_entries * item_h + max(0, vis_entries - 1) * item_gap + round(32 * s)
+    menu_y1 = min(dlg_y1, box_y2 - menu_h)
+
+    return {
+        "s": s,
+        "dlg_box": (dlg_x1, dlg_y1, dlg_x2, box_y2),
+        "menu_box": (menu_x1, menu_y1, menu_x2, box_y2),
+        "pbar_box": (dlg_x1, pbar_y1, menu_x2, pbar_y2),
+        "item_h": item_h,
+        "item_gap": item_gap,
+        "vis_entries": vis_entries,
+    }
+
+
+def render_screen(
+    *,
+    bg_ready: Image.Image,
+    sprite_path: Path,
+    pack: dict,
+    state_name: str,
+    entries: list[dict],
+    selected_idx: int,
+    ds_pal: dict[str, tuple[int, int, int]],
+    lang: str,
+    draw_preview_pbar: bool = False,
+) -> Image.Image:
+    w, h = bg_ready.size
+    lay = compute_layout(w, h, len(entries))
+    s = lay["s"]
+    dlg_box = lay["dlg_box"]
+    menu_box = lay["menu_box"]
+    pbar_box = lay["pbar_box"]
+
+    canvas = bg_ready.copy()
+
+    if sprite_path.is_file():
+        sp_px = max(1, round(2 * s))
+        anchor_x = float(pack.get("sprite_anchor_x", 0.36))
+        height_ratio = float(pack.get("sprite_height_ratio", 0.87))
+        target_lo_h = max(64, round((h / sp_px) * height_ratio))
+        sp_lo = pixelize_sprite_3tone(
+            Image.open(sprite_path).convert("RGBA"),
+            target_h=target_lo_h,
+            ink=ds_pal["ink"],
+            mid=ds_pal["mid"],
+            paper=ds_pal["paper"],
+        )
+        sp_hi = sp_lo.resize((sp_lo.width * sp_px, sp_lo.height * sp_px), Image.Resampling.NEAREST)
+        max_w = round(w * 0.56)
+        if sp_hi.width > max_w:
+            sc = max_w / max(1, sp_hi.width)
+            sp_hi = sp_hi.resize((max_w, max(1, round(sp_hi.height * sc))), Image.Resampling.NEAREST)
+
+        sx = round(w * anchor_x - sp_hi.width / 2)
+        sy = round(42 * s)
+        max_y = dlg_box[3] - round(12 * s)
+        crop_h = max(1, min(sp_hi.height, max_y - sy))
+        canvas.alpha_composite(sp_hi.crop((0, 0, sp_hi.width, crop_h)), (sx, sy))
+
+    out = canvas.convert("RGB")
+    d = ImageDraw.Draw(out)
+
+    rad = max(12, round(32 * s))
+    bw = max(3, round(8 * s))
+    grid_step = max(16, round(44 * s))
+
+    # Bottom-left Dialogue Notebook Card
+    draw_notebook_box(d, dlg_box, radius=rad, border=bw, grid_step=grid_step, ds_pal=ds_pal)
+
+    st = pack["states"][state_name]
+    ui_dict = pack.get("ui", {}).get(lang) or pack.get("ui", {}).get(pack.get("default_lang", "en"), {})
+    char_name = pack.get("character", pack.get("name", "CHARACTER")).upper()
+    hearts = int(st.get("hearts", 3))
+    max_hearts = 3
+
+    # Overlapping Name + Pixel Hearts tab on top-left of dialogue card
+    f_name = load_font(round(40 * s))
+    nb = d.textbbox((0, 0), char_name, font=f_name)
+    name_w = nb[2] - nb[0]
+    h_px = max(3, round(6 * s))
+    heart_w = 8 * h_px
+    heart_gap = round(10 * s)
+    hearts_total_w = max_hearts * heart_w + (max_hearts - 1) * heart_gap
+    tab_x1 = dlg_box[0] + round(40 * s)
+    tab_y1 = dlg_box[1] - round(54 * s)
+    tab_h = round(82 * s)
+    tab_w = round(32 * s) + name_w + round(28 * s) + hearts_total_w + round(32 * s)
+    tab_box = (tab_x1, tab_y1, tab_x1 + tab_w, tab_y1 + tab_h)
+    d.rounded_rectangle(tab_box, radius=max(10, round(20 * s)), fill=ds_pal["paper"], outline=ds_pal["ink"], width=max(3, round(7 * s)))
+    d.text((tab_x1 + round(30 * s), tab_y1 + round(16 * s)), char_name, font=f_name, fill=ds_pal["ink"])
+    hx0 = tab_x1 + round(30 * s) + name_w + round(26 * s)
+    hy0 = tab_y1 + round((tab_h - 7 * h_px) / 2)
+    for i in range(max_hearts):
+        draw_pixel_heart(d, hx0 + i * (heart_w + heart_gap), hy0, px=h_px, ink=ds_pal["ink"], filled=(i < hearts), fill_mid=ds_pal["mid"])
+
+    # Route tag on top-right inside dialogue card
+    tag_dict = st.get("tag", {})
+    tag_txt = tag_dict.get(lang) or tag_dict.get(pack.get("default_lang", "en")) or state_name.upper()
+    f_tag = load_font(round(22 * s))
+    tb = d.textbbox((0, 0), tag_txt, font=f_tag)
+    d.text((dlg_box[2] - (tb[2] - tb[0]) - round(42 * s), dlg_box[1] + round(28 * s)), tag_txt, font=f_tag, fill=ds_pal["ink"])
+
+    # Wrapped dialogue copy
+    dlg_dict = st.get("dialogue", {})
+    dlg_txt = dlg_dict.get(lang) or dlg_dict.get(pack.get("default_lang", "en")) or ""
+    f_dlg = load_font(round(36 * s))
+    dlg_max_w = (dlg_box[2] - dlg_box[0]) - round(92 * s)
+    lines = wrap_text(d, dlg_txt, f_dlg, dlg_max_w)[:3]
+    ly = dlg_box[1] + round(106 * s)
+    for ln in lines:
+        d.text((dlg_box[0] + round(46 * s), ly), ln, font=f_dlg, fill=ds_pal["ink"])
+        ly += round(56 * s)
+
+    # Footer hints & countdown
+    f_hint = load_font(round(23 * s))
+    hints = ui_dict.get("hints", "↑ / ↓ Select   ·   Enter Boot   ·   E Edit")
+    d.text((dlg_box[0] + round(46 * s), dlg_box[3] - round(56 * s)), hints, font=f_hint, fill=ds_pal["ink"])
+
+    prefix = ui_dict.get("auto_boot_prefix", "Auto-boot in")
+    if draw_preview_pbar:
+        cnt_txt = f"{prefix} 5s"
+        cb = d.textbbox((0, 0), cnt_txt, font=f_hint)
+        d.text((dlg_box[2] - (cb[2] - cb[0]) - round(42 * s), dlg_box[3] - round(56 * s)), cnt_txt, font=f_hint, fill=ds_pal["ink"])
+    else:
+        pb = d.textbbox((0, 0), prefix + " 00s", font=f_hint)
+        d.text((dlg_box[2] - (pb[2] - pb[0]) - round(48 * s), dlg_box[3] - round(56 * s)), prefix, font=f_hint, fill=ds_pal["ink"])
+
+    # Bottom-right CHOOSE GIFT Notebook Card
+    draw_notebook_box(d, menu_box, radius=rad, border=bw, grid_step=grid_step, ds_pal=ds_pal)
+
+    hdr_txt = ui_dict.get("choice_header", "CHOOSE GIFT")
+    f_hdr = load_font(round(30 * s))
+    hb = d.textbbox((0, 0), hdr_txt, font=f_hdr)
+    hw = (hb[2] - hb[0]) + round(64 * s)
+    hx1 = (menu_box[0] + menu_box[2] - hw) // 2
+    hdr_box = (hx1, menu_box[1] - round(32 * s), hx1 + hw, menu_box[1] + round(34 * s))
+    d.rounded_rectangle(hdr_box, radius=max(10, round(18 * s)), fill=ds_pal["paper"], outline=ds_pal["ink"], width=max(3, round(7 * s)))
+    d.text((hx1 + round(32 * s), menu_box[1] - round(18 * s)), hdr_txt, font=f_hdr, fill=ds_pal["ink"])
+
+    vis_n = lay["vis_entries"]
+    start_idx = max(0, min(selected_idx - vis_n + 1, max(0, len(entries) - vis_n)))
+    shown = entries[start_idx:start_idx + vis_n]
+
+    f_item_act = load_font(round(29 * s))
+    f_item = load_font(round(27 * s))
+    f_badge = load_font(round(18 * s))
+    irad = max(8, round(16 * s))
+    item_h = lay["item_h"]
+    item_gap = lay["item_gap"]
+    iy = menu_box[1] + round(66 * s)
+
+    for offset, ent in enumerate(shown):
+        idx = start_idx + offset
+        active = idx == selected_idx
+        ent_state = resolve_state_for_entry(ent, pack)
+        badge = ""
+        if idx == 0:
+            badge = ui_dict.get("default_badge", "DEFAULT")
+        elif ent_state == "lts":
+            badge = ui_dict.get("lts_badge", "LTS")
+
+        ib = (menu_box[0] + round(30 * s), iy, menu_box[2] - round(30 * s), iy + item_h)
+        max_label_w = (ib[2] - ib[0]) - round((185 if badge else 78) * s)
+        label = ent["title"]
+        f_use = f_item_act if active else f_item
+        while len(label) > 6 and d.textbbox((0, 0), label, font=f_use)[2] > max_label_w:
+            label = label[:-2].rstrip() + "…"
+
+        tm = (ib[1] + ib[3]) // 2
+        if active:
+            d.rounded_rectangle(ib, radius=irad, fill=ds_pal["ink"])
+            tx = ib[0] + round(26 * s)
+            ts = round(10 * s)
+            d.polygon([(tx, tm - ts), (tx + round(16 * s), tm), (tx, tm + ts)], fill=ds_pal["paper"])
+            d.text((ib[0] + round(58 * s), ib[1] + round((item_h - 34 * s) / 2)), label, font=f_item_act, fill=ds_pal["paper"])
+            if badge:
+                bb = d.textbbox((0, 0), badge, font=f_badge)
+                bw_b, bh_b = bb[2] - bb[0], bb[3] - bb[1]
+                pb = (ib[2] - bw_b - round(38 * s), tm - round((bh_b + 16 * s) / 2), ib[2] - round(16 * s), tm + round((bh_b + 16 * s) / 2))
+                d.rounded_rectangle(pb, radius=max(5, round(10 * s)), fill=ds_pal["paper"])
+                d.text((pb[0] + round(11 * s), pb[1] + round(6 * s)), badge, font=f_badge, fill=ds_pal["ink"])
+        else:
+            d.rounded_rectangle(ib, radius=irad, outline=ds_pal["mid"], width=max(2, round(3 * s)))
+            d.text((ib[0] + round(30 * s), ib[1] + round((item_h - 32 * s) / 2)), label, font=f_item, fill=ds_pal["ink"])
+            if badge:
+                bb = d.textbbox((0, 0), badge, font=f_badge)
+                bw_b, bh_b = bb[2] - bb[0], bb[3] - bb[1]
+                d.text((ib[2] - bw_b - round(24 * s), tm - bh_b // 2), badge, font=f_badge, fill=ds_pal["ink"])
+        iy += item_h + item_gap
+
+    if draw_preview_pbar:
+        pbw = max(2, round(5 * s))
+        prad = max(5, round(10 * s))
+        d.rounded_rectangle(pbar_box, radius=prad, fill=ds_pal["paper"], outline=ds_pal["ink"], width=pbw)
+        fill_x = pbar_box[0] + round((pbar_box[2] - pbar_box[0]) * 0.72)
+        d.rounded_rectangle((pbar_box[0] + pbw, pbar_box[1] + pbw, fill_x, pbar_box[3] - pbw), radius=max(3, prad - pbw), fill=ds_pal["ink"])
+
+    return out
+
+
+def save_grub_png(img: Image.Image, dest: Path, fast_quantize: bool = False) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if fast_quantize:
+        img.quantize(colors=256, method=Image.Quantize.FASTOCTREE).save(dest, format="PNG", optimize=True)
+    else:
+        img.save(dest, format="PNG", optimize=True, compress_level=6)
+
+
+def generate_pbar_pixmaps(out_dir: Path, ds_pal: dict[str, tuple[int, int, int]], height: int) -> None:
+    """Create 9-slice bordered progress bar PNGs matching GRUB2 progress_bar."""
+    h = max(10, height)
+    cap_w = max(5, h // 2)
+    bw = max(2, h // 6)
+
+    def make_slice(prefix: str, fill_rgba: tuple[int, int, int, int], outline_rgba: tuple[int, int, int, int] | None = None, width: int = 0) -> None:
+        full_w = cap_w * 2 + 4
+        im = Image.new("RGBA", (full_w, h), (0, 0, 0, 0))
+        ImageDraw.Draw(im).rounded_rectangle(
+            (0, 0, full_w - 1, h - 1),
+            radius=min(h // 2, 10),
+            fill=fill_rgba,
+            outline=outline_rgba,
+            width=width,
+        )
+        im.crop((0, 0, cap_w, h)).save(out_dir / f"{prefix}_w.png")
+        im.crop((cap_w, 0, cap_w + 4, h)).save(out_dir / f"{prefix}_c.png")
+        im.crop((cap_w + 4, 0, full_w, h)).save(out_dir / f"{prefix}_e.png")
+
+    make_slice("pbar", (*ds_pal["paper"], 255), (*ds_pal["ink"], 255), width=bw)
+    make_slice("pbar_hl", (*ds_pal["ink"], 255))
+
+
+def build_pf2_font(out_dir: Path, size: int) -> str | None:
+    mkfont = shutil.which("grub-mkfont") or shutil.which("grub2-mkfont")
+    if not mkfont:
+        return None
+    ttf = pick_font_path()
+    if not ttf:
+        return None
+    font_size = max(12, size)
+    font_name = f"VN Countdown {font_size}"
+    pf2 = out_dir / "countdown.pf2"
+    res = subprocess.run(
+        [mkfont, "-s", str(font_size), "-n", font_name, "-o", str(pf2), ttf],
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode == 0 and pf2.is_file():
+        return font_name
+    return None
+
+
+def write_theme_txt(
+    out_dir: Path,
+    w: int,
+    h: int,
+    num_entries: int,
+    ds_pal: dict[str, tuple[int, int, int]],
+    pf2_font_name: str | None,
+) -> None:
+    lay = compute_layout(w, h, num_entries)
+    s = lay["s"]
+    dlg_box = lay["dlg_box"]
+    pbar_box = lay["pbar_box"]
+    px, py, px2, py2 = pbar_box
+    pw, ph = px2 - px, py2 - py
+
+    cd_w = round(84 * s)
+    cd_x = dlg_box[2] - round(48 * s) - cd_w
+    cd_y = dlg_box[3] - round(58 * s)
+    ink_hex = rgb_to_hex(ds_pal["ink"])
+    paper_hex = rgb_to_hex(ds_pal["paper"])
+
+    lines = [
+        "# Generated by vn-grub — Dating-Sim Visual Novel GRUB2 Theme",
+        'title-text: ""',
+        'desktop-image: "background.png"',
+        f'desktop-color: "{paper_hex}"',
+        f'terminal-font: "{pf2_font_name or "Fixed Regular 14"}"',
+        'terminal-left: "0"',
+        'terminal-top: "0"',
+        'terminal-width: "100%"',
+        'terminal-height: "100%"',
+        'terminal-border: "0"',
+        "",
+        "+ boot_menu {",
+        "    left = 0",
+        "    top = 0",
+        "    width = 110%",
+        "    height = 100%",
+        f'    item_font = "{pf2_font_name or "Fixed Regular 14"}"',
+        f'    selected_item_font = "{pf2_font_name or "Fixed Regular 14"}"',
+        f"    item_height = {h}",
+        "    item_spacing = 0",
+        "    item_padding = 0",
+        f"    icon_width = {w}",
+        f"    icon_height = {h}",
+        "    item_icon_space = 0",
+        f'    item_color = "{paper_hex}"',
+        f'    selected_item_color = "{paper_hex}"',
+        "    scrollbar = false",
+        "}",
+        "",
+        "+ progress_bar {",
+        '    id = "__timeout__"',
+        f"    left = {px}",
+        f"    top = {py}",
+        f"    width = {pw}",
+        f"    height = {ph}",
+        '    text = ""',
+        '    bar_style = "pbar_*.png"',
+        '    highlight_style = "pbar_hl_*.png"',
+        "    highlight_overlay = true",
+        f'    fg_color = "{ink_hex}"',
+        f'    bg_color = "{paper_hex}"',
+        f'    border_color = "{ink_hex}"',
+        "}",
+    ]
+    if pf2_font_name:
+        lines.extend([
+            "",
+            "+ label {",
+            '    id = "__timeout__"',
+            f"    left = {cd_x}",
+            f"    top = {cd_y}",
+            f"    width = {cd_w}",
+            f"    height = {round(34 * s)}",
+            '    align = "right"',
+            f'    color = "{ink_hex}"',
+            f'    font = "{pf2_font_name}"',
+            '    text = "%ds"',
+            "}",
+        ])
+
+    (out_dir / "theme.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def load_pack(pack_name: str) -> tuple[Path, dict]:
+    pdir = Path(pack_name)
+    if not pdir.is_dir():
+        pdir = PACKS_DIR / pack_name
+    manifest = pdir / "pack.json"
+    if not manifest.is_file():
+        sys.exit(f"Character pack not found: {pack_name} (expected {manifest})")
+    return pdir, json.loads(manifest.read_text(encoding="utf-8"))
+
+
+def build_theme(args: argparse.Namespace) -> None:
+    pack_dir, pack = load_pack(args.pack)
+    w, h = detect_resolution(args.res)
+    lang = args.lang or pack.get("default_lang", "en")
+    palette_id = args.palette or pack.get("default_palette", "shaula_warm")
+    ds_pal = DATING_SIM_PALETTES.get(palette_id, DATING_SIM_PALETTES["shaula_warm"])
+
+    # Resolve boot entries from grub.cfg (or custom JSON / demo fallback for preview)
+    entries: list[dict] = []
+    if args.entries_json:
+        entries = json.loads(Path(args.entries_json).read_text(encoding="utf-8"))
+    elif args.grub_cfg:
+        entries = parse_grub_cfg(Path(args.grub_cfg))
+    if not entries:
+        entries = list(DEFAULT_ENTRIES)
+
+    # Resolve background (explicit --bg -> pack default_bg -> bundled school hallway)
+    bg_path: Path | None = None
+    if args.bg:
+        bg_path = Path(args.bg).expanduser().resolve()
+    if bg_path is None:
+        def_bg = pack.get("default_bg")
+        if def_bg:
+            cand = (pack_dir / def_bg) if (pack_dir / def_bg).is_file() else (REPO_DIR / def_bg)
+            if cand.is_file():
+                bg_path = cand
+    if bg_path is None and DEFAULT_HALLWAY_BG.is_file():
+        bg_path = DEFAULT_HALLWAY_BG
+
+    bg_ready = prepare_dating_sim_background(bg_path, w, h, ds_pal)
+
+    is_preview = bool(getattr(args, "preview_mode", False))
+    out_dir = Path(args.out).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    icons_dir = out_dir / "icons"
+    if not is_preview:
+        icons_dir.mkdir(parents=True, exist_ok=True)
+
+    used_classes: set[str] = set()
+    state_first_icon: dict[str, Path] = {}
+
+    for idx, ent in enumerate(entries):
+        state = resolve_state_for_entry(ent, pack)
+        sprite_rel = pack["states"][state]["sprite"]
+        sprite_path = pack_dir / sprite_rel
+        img = render_screen(
+            bg_ready=bg_ready,
+            sprite_path=sprite_path,
+            pack=pack,
+            state_name=state,
+            entries=entries,
+            selected_idx=idx,
+            ds_pal=ds_pal,
+            lang=lang,
+            draw_preview_pbar=is_preview,
+        )
+
+        if is_preview:
+            dest = out_dir / f"preview-{idx + 1:02d}-{state}.png"
+            save_grub_png(img, dest, fast_quantize=args.fast)
+            print(f"Rendered {dest} ({dest.stat().st_size / 1024:.0f} KB)")
+            continue
+
+        primary_cls = next((c for c in ent["classes"] if c not in used_classes), ent["classes"][0])
+        used_classes.add(primary_cls)
+        dest = icons_dir / f"{primary_cls}.png"
+        save_grub_png(img, dest, fast_quantize=args.fast)
+        state_first_icon.setdefault(state, dest)
+        print(f"Built icons/{primary_cls}.png [{state}] ({dest.stat().st_size / 1024:.0f} KB)")
+
+    if is_preview:
+        return
+
+    # Alias universal fallback classes across major Linux distributions
+    fallbacks = {
+        "linux": [
+            "cachyos", "arch", "ubuntu", "debian", "fedora", "opensuse",
+            "manjaro", "linuxmint", "endeavouros", "nixos", "gnu-linux", "linux", "gnu", "os",
+        ],
+        "lts": ["cachyos-lts", "linux-lts", "arch-lts"],
+        "windows": ["windows11", "windows10", "windows"],
+        "uefi": ["efi", "uefi-firmware", "firmware"],
+    }
+    default_fallback = state_first_icon.get("linux") or next(iter(state_first_icon.values()))
+    bg_dest = out_dir / "background.png"
+    if bg_dest.exists():
+        bg_dest.unlink()
+    try:
+        os.link(default_fallback, bg_dest)
+    except OSError:
+        shutil.copy2(default_fallback, bg_dest)
+    for st, cls_list in fallbacks.items():
+        src_icon = state_first_icon.get(st, default_fallback)
+        for cls in cls_list:
+            alias = icons_dir / f"{cls}.png"
+            if alias.exists():
+                continue
+            try:
+                os.link(src_icon, alias)
+            except OSError:
+                shutil.copy2(src_icon, alias)
+
+    lay = compute_layout(w, h, len(entries))
+    pbar_h = lay["pbar_box"][3] - lay["pbar_box"][1]
+    generate_pbar_pixmaps(out_dir, ds_pal, pbar_h)
+    pf2 = build_pf2_font(out_dir, round(23 * lay["s"]))
+    write_theme_txt(out_dir, w, h, len(entries), ds_pal, pf2)
+    (out_dir / "entries.json").write_text(json.dumps(entries, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"Theme ready at {out_dir} ({w}x{h}, pack={pack['id']}, palette={palette_id}, lang={lang})")
+
+
+def cmd_key_sprite(args: argparse.Namespace) -> None:
+    src = Path(args.input).expanduser().resolve()
+    dst = Path(args.output).expanduser().resolve()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    res = chroma_key_sprite(Image.open(src))
+    res.save(dst, format="PNG", optimize=True)
+    print(f"Keyed sprite saved to {dst} ({res.size[0]}x{res.size[1]}, {dst.stat().st_size / 1024:.0f} KB)")
+
+
+def cmd_list_packs(_args: argparse.Namespace) -> None:
+    if not PACKS_DIR.is_dir():
+        return
+    for p in sorted(PACKS_DIR.iterdir()):
+        mf = p / "pack.json"
+        if mf.is_file():
+            meta = json.loads(mf.read_text(encoding="utf-8"))
+            langs = ", ".join(meta.get("ui", {}).keys())
+            print(f"{meta.get('id', p.name):20s}  {meta.get('name', ''):22s}  langs=[{langs}]")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="vn-grub", description="Bayer-Dithered Visual Novel / Dating-Sim GRUB2 Theme Generator")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_list = sub.add_parser("list-packs", help="List available Character Packs")
+    p_list.set_defaults(func=cmd_list_packs)
+
+    p_key = sub.add_parser("key-sprite", help="Remove flat chroma-key background from a character sprite")
+    p_key.add_argument("input", help="Source image with solid chroma-key backdrop")
+    p_key.add_argument("output", help="Destination transparent RGBA PNG path")
+    p_key.set_defaults(func=cmd_key_sprite)
+
+    for name, is_prev in (("build", False), ("preview", True)):
+        p = sub.add_parser(name, help="Render preview screens" if is_prev else "Build full GRUB2 theme directory")
+        p.add_argument("--pack", default="shaula", help="Character pack ID or path (default: shaula)")
+        p.add_argument("--palette", choices=sorted(DATING_SIM_PALETTES.keys()), default=None, help="Duotone palette (default: shaula_warm)")
+        p.add_argument("--bg", default=None, help="Optional custom background image path (defaults to bundled manga hallway)")
+        p.add_argument("--res", default=None, help="Target resolution WxH (auto-detected by default)")
+        p.add_argument("--lang", default=None, help="Dialogue language (default: en)")
+        p.add_argument("--grub-cfg", default="/boot/grub/grub.cfg", help="Path to grub.cfg for menuentry detection")
+        p.add_argument("--entries-json", default=None, help="Custom menu entries JSON file")
+        p.add_argument("--fast", action="store_true", help="Quantize PNGs to 256 colors for fastest GRUB CPU rendering")
+        p.add_argument("--out", required=True, help="Output directory")
+        p.set_defaults(func=build_theme, preview_mode=is_prev)
+
+    args = ap.parse_args()
+    args.func(args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

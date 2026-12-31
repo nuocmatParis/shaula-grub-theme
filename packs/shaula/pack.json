@@ -1,0 +1,69 @@
+{
+  "id": "shaula",
+  "name": "Shaula & Tux",
+  "character": "SHAULA",
+  "author": "nuocmatParis",
+  "version": "2.0.0",
+  "default_lang": "en",
+  "default_palette": "shaula_warm",
+  "default_bg": "assets/backgrounds/school-hallway.jpg",
+  "sprite_anchor_x": 0.36,
+  "sprite_height_ratio": 0.87,
+  "ui": {
+    "en": {
+      "choice_header": "CHOOSE GIFT",
+      "hints": "↑ / ↓ Select   ·   Enter Boot   ·   E Edit",
+      "auto_boot_prefix": "Auto-boot in",
+      "default_badge": "DEFAULT",
+      "lts_badge": "LTS"
+    }
+  },
+  "states": {
+    "linux": {
+      "sprite": "sprites/linux.png",
+      "hearts": 3,
+      "tag": {
+        "en": "ROUTE 01 · LINUX"
+      },
+      "dialogue": {
+        "en": "“Yayyy, Linux time! Everything’s all warmed up and waiting just for you—let’s gooo!”"
+      }
+    },
+    "lts": {
+      "sprite": "sprites/lts.png",
+      "hearts": 3,
+      "tag": {
+        "en": "ROUTE 02 · LTS KERNEL"
+      },
+      "dialogue": {
+        "en": "“Playing it safe with LTS today? Ehehe~ smart choice! I’ll keep everything super smooth and cozy for you.”"
+      }
+    },
+    "windows": {
+      "sprite": "sprites/windows.png",
+      "hearts": 2,
+      "tag": {
+        "en": "BAD END? · WINDOWS"
+      },
+      "dialogue": {
+        "en": "“Hmph?! Windows again?! Fine… go ahead, just don’t forget to come right back to me, okay?!”"
+      }
+    },
+    "uefi": {
+      "sprite": "sprites/uefi.png",
+      "hearts": 3,
+      "tag": {
+        "en": "SYSTEM · UEFI / BIOS"
+      },
+      "dialogue": {
+        "en": "“Ooh, peeking into UEFI / BIOS? Careful what switches you poke in there—remember what you change, okay~?”"
+      }
+    }
+  },
+  "class_rules": [
+    { "state": "lts", "classes": ["cachyos-lts", "linux-lts", "arch-lts", "lts"], "title_contains": ["(lts)", " lts"] },
+    { "state": "windows", "classes": ["windows11", "windows10", "windows", "win"], "title_contains": ["windows"] },
+    { "state": "uefi", "classes": ["efi", "uefi-firmware", "firmware", "uefi", "bios"], "title_contains": ["uefi", "bios", "firmware"] },
+    { "state": "linux", "classes": ["cachyos", "arch", "gnu-linux", "linux", "gnu", "os", "ubuntu", "debian", "fedora", "opensuse", "manjaro", "nixos"], "title_contains": [] }
+  ]
+}
